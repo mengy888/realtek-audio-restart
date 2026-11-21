@@ -66,6 +66,12 @@ function Write-Info {
     Write-Line ('             ' + $Text) 'DarkGray'
 }
 
+# Machine-readable exit marker: the GUI reads it instead of relying on Process.ExitCode
+function Write-ExitMarker {
+    param([int]$Code)
+    if ($script:Redir) { Write-Output ('[EXITCODE] ' + $Code) }
+}
+
 # ---------------------------------------------------------------- Device lookup
 
 function Get-PnpParent {
@@ -306,6 +312,7 @@ if ($DryRun) {
     Write-Line '' 
     Write-Line '[DryRun] Detection complete; nothing was changed.' 'Yellow'
     Write-Line ('Log: ' + $script:LogFile) 'Gray'
+    Write-ExitMarker 0
     exit 0
 }
 
@@ -482,10 +489,12 @@ Write-Line ''
 if ($script:Failures.Count -eq 0) {
     Write-Line 'Result: SUCCESS - the audio driver stack was fully reloaded, no reboot needed.' 'Green'
     Write-Line ('Log: ' + $script:LogFile) 'Gray'
+    Write-ExitMarker 0
     exit 0
 } else {
     Write-Line ('Result: FAILED (' + $script:Failures.Count + ' item(s))') 'Red'
     foreach ($f in $script:Failures) { Write-Line ('  - ' + $f) 'Red' }
     Write-Line ('Log: ' + $script:LogFile) 'Gray'
+    Write-ExitMarker 2
     exit 2
 }

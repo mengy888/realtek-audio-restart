@@ -66,6 +66,12 @@ function Write-Info {
     Write-Line ('             ' + $Text) 'DarkGray'
 }
 
+# 机器可读的退出码标记：图形界面靠它判断结果，不依赖 Start-Process 的 Process.ExitCode
+function Write-ExitMarker {
+    param([int]$Code)
+    if ($script:Redir) { Write-Output ('[EXITCODE] ' + $Code) }
+}
+
 # ---------------------------------------------------------------- 设备查询
 
 function Get-PnpParent {
@@ -306,6 +312,7 @@ if ($DryRun) {
     Write-Line '' 
     Write-Line '[DryRun] 检测完成，未改动任何服务或设备。' 'Yellow'
     Write-Line ('日志：' + $script:LogFile) 'Gray'
+    Write-ExitMarker 0
     exit 0
 }
 
@@ -482,10 +489,12 @@ Write-Line ''
 if ($script:Failures.Count -eq 0) {
     Write-Line '结果：成功——音频驱动栈已完整重载，无需重启电脑。' 'Green'
     Write-Line ('日志：' + $script:LogFile) 'Gray'
+    Write-ExitMarker 0
     exit 0
 } else {
     Write-Line ('结果：失败（' + $script:Failures.Count + ' 项）') 'Red'
     foreach ($f in $script:Failures) { Write-Line ('  - ' + $f) 'Red' }
     Write-Line ('日志：' + $script:LogFile) 'Gray'
+    Write-ExitMarker 2
     exit 2
 }

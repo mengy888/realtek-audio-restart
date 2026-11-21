@@ -233,13 +233,28 @@ $timer.Add_Tick({
             $script:Log.ScrollToCaret()
         }
 
-        $script:ExitCode = $script:Proc.ExitCode
+        # Prefer the [EXITCODE] marker printed by the engine; Process.ExitCode may be unavailable inside UI event callbacks
+        $mark = [regex]::Match($script:Log.Text, '\[EXITCODE\]\s*(\d+)')
+        if ($mark.Success) {
+            $script:ExitCode = [int]$mark.Groups[1].Value
+        } else {
+            $script:ExitCode = $null
+            try {
+                $raw = $script:Proc.ExitCode
+                if ($null -ne $raw) { $script:ExitCode = [int]$raw }
+            } catch { }
+        }
+
         if ($script:ExitCode -eq 0) {
             $script:Status.ForeColor = [System.Drawing.Color]::FromArgb(0, 130, 70)
             $script:Status.Text = 'Done: audio driver stack fully reloaded'
         } else {
             $script:Status.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40)
-            $script:Status.Text = 'Failed: exit code ' + $script:ExitCode + '; see the log below'
+            if ($null -eq $script:ExitCode) {
+                $script:Status.Text = 'Failed: exit code unavailable; see the log below'
+            } else {
+                $script:Status.Text = 'Failed: exit code ' + $script:ExitCode + '; see the log below'
+            }
             $errText = & $script:Drain $script:ErrFile
             if ($errText) {
                 $script:Log.AppendText("`r`n--- stderr ---`r`n" + $errText)
@@ -251,7 +266,9 @@ $timer.Add_Tick({
         $script:Chk.Enabled = $true
 
         if ($script:AutoTest) {
-            [Console]::Out.WriteLine('GUI_AUTOTEST_RESULT exit=' + $script:ExitCode)
+            $shown = 'unknown'
+            if ($null -ne $script:ExitCode) { $shown = [string]$script:ExitCode }
+            [Console]::Out.WriteLine('GUI_AUTOTEST_RESULT exit=' + $shown + ' status=' + $script:Status.Text)
             [Console]::Out.Flush()
             $script:Form.Close()
         }

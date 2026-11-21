@@ -233,13 +233,28 @@ $timer.Add_Tick({
             $script:Log.ScrollToCaret()
         }
 
-        $script:ExitCode = $script:Proc.ExitCode
+        # 优先取引擎输出的 [EXITCODE] 标记；Process.ExitCode 在界面事件里可能拿不到值
+        $mark = [regex]::Match($script:Log.Text, '\[EXITCODE\]\s*(\d+)')
+        if ($mark.Success) {
+            $script:ExitCode = [int]$mark.Groups[1].Value
+        } else {
+            $script:ExitCode = $null
+            try {
+                $raw = $script:Proc.ExitCode
+                if ($null -ne $raw) { $script:ExitCode = [int]$raw }
+            } catch { }
+        }
+
         if ($script:ExitCode -eq 0) {
             $script:Status.ForeColor = [System.Drawing.Color]::FromArgb(0, 130, 70)
             $script:Status.Text = '完成：音频驱动栈已彻底重载'
         } else {
             $script:Status.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40)
-            $script:Status.Text = '失败：退出码 ' + $script:ExitCode + '，详见下方日志'
+            if ($null -eq $script:ExitCode) {
+                $script:Status.Text = '失败：未取得退出码，详见下方日志'
+            } else {
+                $script:Status.Text = '失败：退出码 ' + $script:ExitCode + '，详见下方日志'
+            }
             $errText = & $script:Drain $script:ErrFile
             if ($errText) {
                 $script:Log.AppendText("`r`n--- 错误输出 ---`r`n" + $errText)
@@ -251,7 +266,9 @@ $timer.Add_Tick({
         $script:Chk.Enabled = $true
 
         if ($script:AutoTest) {
-            [Console]::Out.WriteLine('GUI_AUTOTEST_RESULT exit=' + $script:ExitCode)
+            $shown = 'unknown'
+            if ($null -ne $script:ExitCode) { $shown = [string]$script:ExitCode }
+            [Console]::Out.WriteLine('GUI_AUTOTEST_RESULT exit=' + $shown + ' status=' + $script:Status.Text)
             [Console]::Out.Flush()
             $script:Form.Close()
         }
