@@ -14,13 +14,33 @@ On most modern laptops the codec (Realtek) sits behind an Intel SST / HD Audio c
 
 Disabling/re-enabling the device in Device Manager is usually not enough: the parent controller keeps its state. This tool restarts the **parent controller**, which tears down and re-creates the entire audio child chain — the same thing a boot does.
 
+On Intel SST laptops there is a second, sneakier cause. The DSP controller usually ships with *Allow the computer to turn off this device to save power* enabled; once it drops into low power (idle or after sleep) the jack interrupt has nobody to serve it, so plugging a headphone in does nothing until the codec is re-enumerated. The optional **auto guard** below turns that off and keeps the codec freshly initialized.
+
 ## Quick start
 
 1. Download the folder for your language: `en/` or `zh/`.
 2. Double-click **`Start-AudioRestart.cmd`** and accept the UAC prompt (driver reload requires administrator rights).
 3. Click **Restart audio** and wait 20–90 seconds. Audio cuts out briefly — that is expected.
 
-No installation, no background service, no registry changes.
+The manual tool installs nothing. The optional guard described below registers one scheduled task.
+
+## Auto guard (optional)
+
+If you would rather not run the tool at all, install the guard once. It starts at logon, stays in the background with no window and no tray icon, and acts only when the stack is actually broken.
+
+- Turns off device power management on the Intel SST DSP controller, so the controller never powers down and jack interrupts keep being served.
+- After every resume from sleep/hibernate, re-initializes the codec (~1–3 s of silence) to reset jack detection.
+- Polls every 20 s: device problem code, `AudioEndpointBuilder` / `Audiosrv` state, active Realtek playback endpoints.
+- After 3 consecutive failures (~1 min) it runs a light repair (restart the vendor service + `pnputil /restart-device` on the codec); if that fails it runs the full engine.
+- Cooldown 5 minutes, at most 5 repairs per hour. A healthy stack means it does nothing at all.
+
+```powershell
+.\Install-AudioGuard.cmd    # double-click; requests elevation by itself
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status
+.\Uninstall-AudioGuard.cmd  # removes the task and stops the guard
+```
+
+Install location `C:\ProgramData\RealtekAudioGuard`, scheduled task `RealtekAudioGuard`, log `guard.log`.
 
 ## What is inside
 
@@ -29,6 +49,8 @@ No installation, no background service, no registry changes.
 | `Start-AudioRestart.cmd` | Double-click entry point (hidden console, GUI only) |
 | `AudioRestartTool.ps1` | GUI: button, live status, streaming log |
 | `Restart-Audio.ps1` | The engine; also usable from the command line |
+| `AudioGuard.ps1` | Optional background guard: watches the stack and repairs it automatically |
+| `Install-AudioGuard.cmd` / `Uninstall-AudioGuard.cmd` | Install / remove the guard (self-elevating) |
 
 `zh/` and `en/` contain the same code with Chinese or English messages — the scripts are line-for-line identical apart from strings, so behaviour is the same in both.
 
@@ -74,7 +96,7 @@ Exit codes: `0` success, `1` environment/permission problem, `2` execution or ve
 - Only audio devices and audio services are touched. No registry edits, no service start-type changes, no other hardware.
 - If the device does not come back within ~25 s, the tool tries to re-enable it and reports loudly instead of failing silently.
 - Every run writes `audio_restart_*.log` next to the scripts, so each step can be audited afterwards.
-- Nothing is installed, nothing is scheduled, nothing runs at startup.
+- The manual tool installs nothing and schedules nothing. Only the optional guard registers a single scheduled task (`RealtekAudioGuard`, triggered at logon).
 
 ## Troubleshooting
 
@@ -84,6 +106,7 @@ Exit codes: `0` success, `1` environment/permission problem, `2` execution or ve
 | Tool reports "device did not recover" | Reboot Windows once — the driver chain needs a clean start. |
 | Script blocked by security software | Add an exclusion, or run the `.ps1` manually with `-ExecutionPolicy Bypass`. |
 | No Realtek device found | Pass `-DeviceMatch` with your vendor ID, or open an issue with the output of `-DryRun`. |
+| Want to force a device reset while testing | Use `pnputil /restart-device`. Do **not** use `pnputil /disable-device` on an Intel SST codec: it answers "System reboot is needed to complete configuration operations" and leaves a pending-reboot state in which `restart-device` / `enable-device` all fail until the machine is rebooted. |
 
 ## Requirements
 

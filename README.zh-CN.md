@@ -14,13 +14,33 @@
 
 在设备管理器里"禁用/启用"设备通常不够：父级控制器仍然保持着原状态。这个工具重启的是**父级控制器**，它会连带拆掉并重建整条音频子设备链——这正是开机时发生的事。
 
+Intel SST 平台还有第二个更隐蔽的原因：DSP 控制器默认开着"允许计算机关闭此设备以节约电源"。一旦它降到低功耗（空闲或睡眠之后），插孔中断就没人处理，插上耳机自然没反应，直到编解码器被重新枚举。下面的**自动守护**会关掉这个开关，并保持编解码器处于刚初始化好的状态。
+
 ## 快速开始
 
 1. 下载对应语言目录：`zh/` 或 `en/`。
 2. 双击 **`Start-AudioRestart.cmd`**，在 UAC 提示上点"是"（重载驱动必须管理员权限）。
 3. 点 **开始重启 / Restart audio**，等 20~90 秒。期间音频会短暂中断，属正常现象。
 
-不安装任何东西，不驻留后台服务，不改注册表。
+手动工具本身不安装任何东西；下面是可选的守护，会注册一个计划任务。
+
+## 自动守护（可选）
+
+如果你根本不想再手动点程序，装一次守护即可。它在登录时启动，无窗口、无托盘，常驻后台，只在音频栈真的异常时才动手。
+
+- 关闭 Intel SST DSP 控制器的设备省电开关，让控制器不再断电、插孔中断始终有人处理。
+- 每次从睡眠/休眠唤醒后，重初始化编解码器（约 1~3 秒静音），把插孔检测重置一遍。
+- 每 20 秒巡检：设备问题码、`AudioEndpointBuilder` / `Audiosrv` 状态、Realtek 活跃播放端点。
+- 连续 3 次（约 1 分钟）异常才动手：先轻量修复（重启厂商服务 + 对编解码器执行 `pnputil /restart-device`），还不行才调用完整引擎。
+- 冷却 5 分钟，每小时最多 5 次。一切正常时完全不动作。
+
+```powershell
+.\Install-AudioGuard.cmd    # 双击即可，会自动提权
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status
+.\Uninstall-AudioGuard.cmd  # 移除计划任务并停止守护
+```
+
+安装位置 `C:\ProgramData\RealtekAudioGuard`，计划任务名 `RealtekAudioGuard`，日志 `guard.log`。
 
 ## 文件说明
 
@@ -29,6 +49,8 @@
 | `Start-AudioRestart.cmd` | 双击入口（隐藏控制台，只留图形界面） |
 | `AudioRestartTool.ps1` | 图形界面：按钮、状态提示、实时日志 |
 | `Restart-Audio.ps1` | 执行引擎，也可命令行直接调用 |
+| `AudioGuard.ps1` | 可选的后台守护：巡检音频栈并在异常时自动修复 |
+| `Install-AudioGuard.cmd` / `Uninstall-AudioGuard.cmd` | 安装 / 卸载守护（自动提权） |
 
 `zh/` 与 `en/` 是同一份代码的中英文版本，除文案外逐行一致，行为完全相同。
 
@@ -74,7 +96,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Restart-Audio.ps1 -DeviceM
 - 只操作音频设备与音频服务，不改注册表、不改服务启动类型、不碰其它硬件。
 - 若设备 25 秒内没有恢复，工具会自动尝试重新启用，并明确报错，而不是静默失败。
 - 每次运行会在脚本目录生成 `audio_restart_*.log`，每一步都可事后追溯。
-- 不安装、不注册计划任务、不设置开机自启。
+- 手动工具不安装、不注册计划任务；只有可选的守护会注册一个计划任务（`RealtekAudioGuard`，登录时触发）。
 
 ## 常见问题
 
@@ -84,6 +106,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Restart-Audio.ps1 -DeviceM
 | 提示"设备未能恢复" | 重启一次电脑，让驱动链干净启动 |
 | 脚本被安全软件拦截 | 加白名单，或手动用 `-ExecutionPolicy Bypass` 运行 `.ps1` |
 | 没找到 Realtek 设备 | 用 `-DeviceMatch` 传你的厂商 ID；或在 issue 里附上 `-DryRun` 的输出 |
+| 测试时想强制重置设备 | 用 `pnputil /restart-device`。**不要**对 Intel SST 编解码器用 `pnputil /disable-device`：它会返回"System reboot is needed to complete configuration operations"，并把设备卡在"待重启完成"状态，之后 `restart-device` / `enable-device` 全部失效，只能靠重启电脑解开 |
 
 ## 运行要求
 
