@@ -29,16 +29,31 @@ Intel SST 平台还有第二个更隐蔽的原因：DSP 控制器默认开着"�
 如果你根本不想再手动点程序，装一次守护即可。它在登录时启动，无窗口、无托盘，常驻后台，只在音频栈真的异常时才动手。
 
 - 关闭 Intel SST DSP 控制器的设备省电开关，让控制器不再断电、插孔中断始终有人处理。
-- 每次从睡眠/休眠唤醒后，重初始化编解码器（约 1~3 秒静音），把插孔检测重置一遍。
-- 每 20 秒巡检：设备问题码、`AudioEndpointBuilder` / `Audiosrv` 状态、Realtek 活跃播放端点。
-- 连续 3 次（约 1 分钟）异常才动手：先轻量修复（重启厂商服务 + 对编解码器执行 `pnputil /restart-device`），还不行才调用完整引擎。
+- 每次从睡眠/休眠唤醒后，重初始化编解码器（约 20 秒端点重建），把插孔检测重置一遍。
+- 每 20 秒巡检：设备问题码、插孔检测设备状态、`AudioEndpointBuilder` / `Audiosrv` 状态、Realtek 活跃播放端点。
+- 连续 3 次（约 1 分钟）异常才动手：先重载插孔检测设备（Intel Detection Verification），再轻量修复（重启厂商服务 + 对编解码器执行 `pnputil /restart-device`），还不行才调用完整引擎。
 - 冷却 5 分钟，每小时最多 5 次。一切正常时完全不动作。
+
+### 插孔检测预武装（v1.1）
+
+排查中发现真正的第一环：本机的 `Detection Verification` 设备（Intel 插孔检测卸载，`oem19.inf`）**在每次开机时加载 `\Driver\WudfRd` 都会失败**（System 日志 Kernel-PnP 219），插孔事件因此没人上报；而"扬声器端点"始终 ACTIVE，所以只检查"有没有活跃端点"的旧判据看不出问题——这就是"重启才好、之后又不灵"的来源。
+
+因此守护增加了三处"预武装"（重载编解码器 = 重新武装插孔检测）：
+
+1. **开机/登录后 90 秒**做一次，正好在系统初始化完、用户还没开始播放时；
+2. **每次唤醒后**做一次；
+3. **空闲兜底**：当耳机端点为"未插入"（`DeviceState=8`）且 `powercfg /requests` 显示没有音频流占用时，每 90 分钟做一次——这能自愈"插着耳机却没被枚举"的状态。
+
+有音频流在播时绝不动作（会检查 `powercfg /requests`），因此不会打断你正在听的东西。端点重建期间端点会短暂（约 5~8 秒）消失，这是 `pnputil /restart-device` 的正常现象。
 
 ```powershell
 .\Install-AudioGuard.cmd    # 双击即可，会自动提权
 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status -PreArm   # 立即预武装一次
 .\Uninstall-AudioGuard.cmd  # 移除计划任务并停止守护
 ```
+
+`-Status` 现在会额外打印：耳机插孔是否已插入（读 Headphone 端点状态）、插孔检测设备状态、当前是否有音频流占用、上次预武装时间。
 
 安装位置 `C:\ProgramData\RealtekAudioGuard`，计划任务名 `RealtekAudioGuard`，日志 `guard.log`。
 

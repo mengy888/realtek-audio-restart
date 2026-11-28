@@ -1,14 +1,19 @@
 ﻿<#
-    AudioGuard.ps1  v1.0
-    Realtek 音频自动守护：登录后常驻后台。唤醒时重初始化编解码器（重置插孔检测），
-    平时每 20 秒巡检一次驱动栈健康状况；仅当真的异常时才自动修复，
-    正常时完全不动作、不打断正在播放的声音。
+    AudioGuard.ps1  v1.1
+    Realtek 音频自动守护：登录后常驻后台。
+      · 每 20 秒巡检一次驱动栈健康状况，真的异常才自动修复，正常时不动、不打断声音
+      · 开机/登录后 90 秒做一次“插孔检测预武装”：本机 Intel Detection Verification
+        设备在每次开机时加载 WudfRd 会失败，导致插孔检测停摆；重载编解码器可重新武装
+      · 唤醒（电源事件 EventType 7）后同样重新武装
+      · 空闲兜底：耳机端点为“未插入”、且没有任何音频流占用时，每 90 分钟自动预武装一次，
+        以此自愈“插着耳机却没被枚举”的状态；有声音在播时绝不动作
 
     用法：
       AudioGuard.ps1                 常驻守护（由计划任务在登录时自动启动）
       AudioGuard.ps1 -Status         打印当前健康状况
       AudioGuard.ps1 -Once           只做一次健康检查
       AudioGuard.ps1 -Once -Repair   检查，不健康则立即修复
+      AudioGuard.ps1 -Status -PreArm 立即执行一次预武装（需管理员，会静音约 20 秒）
       AudioGuard.ps1 -Install        安装：复制到 ProgramData 并注册计划任务
       AudioGuard.ps1 -Uninstall      卸载：移除计划任务并停止守护
 #>
@@ -17,7 +22,8 @@ param(
     [switch]$Uninstall,
     [switch]$Once,
     [switch]$Status,
-    [switch]$Repair
+    [switch]$Repair,
+    [switch]$PreArm
 )
 
 $ErrorActionPreference = 'Continue'
@@ -31,7 +37,13 @@ $script:LogFile    = Join-Path $script:LogDir 'guard.log'
 $script:EngineOut  = Join-Path $script:LogDir 'engine_last.out'
 $script:Cooldown   = 300
 $script:MaxPerHour = 5
-$script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Uninstall)
+$script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Uninstall -or $PreArm)
+
+# 必须用全路径：计划任务环境里 PATH 不一定含 System32，裸写 pnputil.exe 会静默失败
+$script:PnPUtil    = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+$script:PowerCfg   = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+$script:LastPreArm = [datetime]::MinValue
+$script:PreArmGap  = 90   # 分钟：空闲兜底预武装的最小间隔
 
 # ---------------------------------------------------------------- 基础
 
@@ -101,6 +113,88 @@ function Get-ActiveEndpoints {
     return $n
 }
 
+function Get-RealtekEndpoints {
+    # 取本机所有归属 Realtek 的播放端点（含插孔类型与端点状态）
+    $base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+    $list = New-Object System.Collections.ArrayList
+    foreach ($k in (Get-ChildItem $base -ErrorAction SilentlyContinue)) {
+        $st = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).DeviceState
+        if ($null -eq $st) { continue }
+        $props = Join-Path $k.PSPath 'Properties'
+        $name = ''
+        $role = ''
+        try { $name = [string](Get-ItemProperty -LiteralPath $props -ErrorAction Stop).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6' } catch { }
+        try { $role = [string](Get-ItemProperty -LiteralPath $props -ErrorAction Stop).'{a45c254e-df1c-4efd-8020-67d146a850e0},2' } catch { }
+        if ($name -notmatch 'Realtek') { continue }
+        [void]$list.Add([pscustomobject]@{
+            Id     = $k.PSChildName
+            State  = [int]$st
+            Role   = $role
+            Active = ((($st -band 1) -eq 1))
+        })
+    }
+    return $list
+}
+
+function Get-JackState {
+    # 插孔状态：Headphone 端点为 ACTIVE 说明系统已认到耳机；
+    # 端点存在但非 ACTIVE（8=未插入 / 4=不存在）说明系统没认到耳机
+    $eps = Get-RealtekEndpoints
+    $hp  = $eps | Where-Object { $_.Role -eq 'Headphone' -and $_.State -ne 4 } | Select-Object -First 1
+    $spk = $eps | Where-Object { $_.Role -eq 'Speaker'   -and $_.Active }        | Select-Object -First 1
+    $plugged = [bool]($hp -and $hp.Active)
+    return [pscustomobject]@{
+        Plugged      = $plugged
+        Known        = [bool]$hp
+        HeadphoneId  = if ($hp) { $hp.Id } else { '' }
+        HeadphoneRaw = if ($hp) { $hp.State } else { -1 }
+        SpeakerOk    = [bool]$spk
+    }
+}
+
+function Test-AudioBusy {
+    # 有音频流占用时不做任何重载，避免把正在播放的声音打断
+    # 只认音频类驱动请求：powercfg 的 DRIVER 段里也可能出现显卡/网卡，不能一概视为占用
+    try { $req = (& $script:PowerCfg /requests 2>&1 | Out-String) } catch { return $false }
+    return [bool]($req -match '\[DRIVER\].*(Audio|Realtek|音频|Intel)')
+}
+
+function Get-DetectionDevice {
+    try {
+        return (Get-PnpDevice -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -like '*DETECTIONVERIFICATION*' } |
+            Select-Object -First 1)
+    } catch { return $null }
+}
+
+function Get-JackWarningCount {
+    # 统计指定时间窗内 Kernel-PnP 219/225 里与插孔检测相关的加载失败
+    param([datetime]$Since)
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 219, 225; StartTime = $Since} -ErrorAction Stop
+        return @($ev | Where-Object { $_.Message -match 'DetectionVerification|WudfRd' }).Count
+    } catch { return 0 }
+}
+
+function Invoke-PreArm {
+    # 预武装插孔检测：重载功能设备（编解码器），代价是约 20 秒端点重建
+    # 只在没有音频流占用时执行；这是“插着耳机却没被系统认出”的唯一软件侧解法
+    param([string]$FuncId = '', [string]$Why = '')
+    if (Test-AudioBusy) {
+        Write-Guard ('跳过预武装（有音频流占用）：' + $Why)
+        return $false
+    }
+    if (-not $FuncId) {
+        $t = Find-RealtekFunction
+        if ($t) { $FuncId = $t.Func }
+    }
+    if (-not $FuncId) { Write-Guard '预武装失败：找不到 Realtek 功能设备' 'WARN'; return $false }
+
+    $script:LastPreArm = Get-Date
+    Write-Guard ('预武装插孔检测（' + $Why + '）：重载编解码器')
+    return (Invoke-DeviceRestart $FuncId)
+}
+
 function Test-AudioHealth {
     param([string]$FuncId)
 
@@ -128,11 +222,19 @@ function Test-AudioHealth {
     $active = Get-ActiveEndpoints 'Render'
     if ($active -lt 1) { [void]$issues.Add('没有 ACTIVE 的 Realtek 播放端点') }
 
+    # 插孔检测卸载设备（Intel Detection Verification）：它一挂，插孔事件就没人上报
+    $dv = Get-DetectionDevice
+    if ($dv) {
+        if ([string]$dv.Status -ne 'OK') { [void]$issues.Add('插孔检测设备状态 ' + $dv.Status) }
+    }
+
     return [pscustomobject]@{
         Healthy = ($issues.Count -eq 0)
         Issues  = @($issues)
         Active  = $active
         Device  = $dev
+        Jack    = (Get-JackState)
+        DetDev  = $dv
     }
 }
 
@@ -148,14 +250,15 @@ function Invoke-DeviceRestart {
     if (-not $FuncId) { return $false }
 
     $out = ''
-    try { $out = (& pnputil.exe /restart-device $FuncId 2>&1 | Out-String) } catch { $out = [string]$_ }
-    if ($out -match 'Failed|pending system reboot|PendingReboot') {
+    try { $out = (& $script:PnPUtil /restart-device $FuncId 2>&1 | Out-String) } catch { $out = [string]$_ }
+    if ($out -match 'Failed|pending system reboot|PendingReboot|not recognized') {
         $tail = (($out.Trim() -split "`r`n") | Select-Object -Last 1)
         Write-Guard ('设备重启未成功：' + $tail) 'WARN'
         return $false
     }
 
-    for ($i = 0; $i -lt 12; $i++) {
+    # 实测本机端点重建最长约 20 秒（期间端点会短暂 NOTPRESENT），给足 30 秒
+    for ($i = 0; $i -lt 43; $i++) {
         Start-Sleep -Milliseconds 700
         $now = Get-DeviceState $FuncId
         if ($now -and $now.Status -eq 'OK' -and (Get-ActiveEndpoints 'Render') -ge 1) { return $true }
@@ -167,8 +270,7 @@ function Invoke-DeviceRestart {
 function Invoke-JackRefresh {
     # 唤醒后重初始化编解码器（重置插孔检测），代价最小
     param([string]$FuncId = '')
-    Write-Guard '唤醒后重初始化编解码器（重置插孔检测）'
-    return (Invoke-DeviceRestart $FuncId)
+    return (Invoke-PreArm $FuncId '系统唤醒')
 }
 
 function Invoke-LightRepair {
@@ -181,6 +283,12 @@ function Invoke-LightRepair {
 
     Write-Guard ('轻量修复：重启厂商服务并重初始化编解码器 ' + $FuncId)
     try { Restart-Service -Name 'RtkAudioUniversalService' -Force -ErrorAction SilentlyContinue } catch { }
+
+    # 先重载插孔检测卸载设备（Intel Detection Verification），它能单独修复“插孔事件不上报”
+    $dv = Get-DetectionDevice
+    if ($dv) {
+        try { $null = (& $script:PnPUtil /restart-device $dv.InstanceId 2>&1 | Out-String) } catch { }
+    }
 
     # 只用 restart-device，不要用 disable/enable：后者会留下“待重启完成”的状态，反而让后续操作全部失败
     if (-not (Invoke-DeviceRestart $FuncId)) { return $false }
@@ -278,6 +386,11 @@ function Start-Watch {
         $repairTimes = New-Object System.Collections.ArrayList
         $badStreak   = 0
 
+        # 开机/登录后的第一次预武装：本机 Intel Detection Verification 在每次开机时
+        # 加载 WudfRd 都会失败，导致插孔检测停摆，只有重载编解码器才能重新武装
+        $startAt     = Get-Date
+        $bootArmed   = $false
+
         while ($true) {
             $ev = $null
             try { $ev = Wait-Event -Timeout 20 } catch { Start-Sleep -Seconds 20 }
@@ -304,6 +417,28 @@ function Start-Watch {
             if ($h.Healthy) {
                 if ($badStreak -gt 0) { Write-Guard '音频栈已恢复正常' }
                 $badStreak = 0
+
+                # 开机后 90 秒（等系统初始化完）做一次预武装；有声音在播就等下一轮，
+                # 最多等 15 分钟，之后记一条 WARN 交给空闲兜底，避免一直卡着不动作
+                if (-not $bootArmed -and ((Get-Date) - $startAt).TotalSeconds -ge 90) {
+                    if (-not (Test-AudioBusy)) {
+                        $bootArmed = $true
+                        $warn = Get-JackWarningCount $startAt
+                        $why = '开机预武装'
+                        if ($warn -gt 0) { $why += '（本次启动有 ' + $warn + ' 条插孔检测加载失败）' }
+                        [void](Invoke-PreArm $funcId $why)
+                    }
+                    elseif (((Get-Date) - $startAt).TotalMinutes -ge 15) {
+                        $bootArmed = $true
+                        Write-Guard '开机预武装被音频流占用，已跳过，改为空闲时兜底' 'WARN'
+                    }
+                }
+                elseif ($bootArmed -and -not $h.Jack.Plugged -and
+                        ((Get-Date) - $script:LastPreArm).TotalMinutes -ge $script:PreArmGap) {
+                    # 空闲兜底：系统认不到耳机时，耳机端点为“未插入”，此时无人监听，
+                    # 重载不会打断任何声音，正好用来恢复插孔检测
+                    [void](Invoke-PreArm $funcId '空闲兜底')
+                }
                 continue
             }
 
@@ -433,7 +568,7 @@ if ($Uninstall) {
     exit 0
 }
 
-if ($Status -or $Once) {
+if ($Status -or $Once -or $PreArm) {
     $t = Find-RealtekFunction
     $funcId = $null
     if ($t) { $funcId = $t.Func }
@@ -447,11 +582,29 @@ if ($Status -or $Once) {
         Write-Host '设备：未找到'
     }
     Write-Host ('ACTIVE 的 Realtek 播放端点：' + $h.Active)
+    $j = $h.Jack
+    if ($j.Known) {
+        Write-Host ('耳机插孔：' + $(if ($j.Plugged) { '已插入（系统已认到耳机）' } else { '未插入 / 系统没认到' }) +
+                    '  端点状态=' + $j.HeadphoneRaw)
+    } else {
+        Write-Host '耳机插孔：找不到 Headphone 端点'
+    }
+    if ($h.DetDev) {
+        Write-Host ('插孔检测设备：' + $h.DetDev.Status + '（' + $h.DetDev.FriendlyName + '）')
+    } else {
+        Write-Host '插孔检测设备：不存在'
+    }
+    Write-Host ('有音频流占用：' + $(if (Test-AudioBusy) { '是（不做任何重载）' } else { '否' }))
+    Write-Host ('上次预武装：' + $(if ($script:LastPreArm -gt [datetime]::MinValue) { $script:LastPreArm.ToString('yyyy-MM-dd HH:mm:ss') } else { '本进程尚未执行' }))
     if ($h.Issues.Count -gt 0) { Write-Host ('问题：' + ($h.Issues -join '；')) }
 
     if ($Once -and $Repair -and -not $h.Healthy) {
         if (-not (Test-Admin)) { Write-Host '需要管理员权限才能修复'; exit 1 }
         [void](Invoke-Repair ($h.Issues -join '；') $funcId)
+    }
+    if ($PreArm) {
+        if (-not (Test-Admin)) { Write-Host '需要管理员权限才能预武装'; exit 1 }
+        [void](Invoke-PreArm $funcId '手动')
     }
     exit 0
 }

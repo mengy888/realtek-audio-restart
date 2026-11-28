@@ -1,14 +1,19 @@
 ﻿<#
-    AudioGuard.ps1  v1.0
-    Realtek audio auto-guard: runs in the background after logon. On wake it re-initializes the codec (reset jack detection),
-    and polls the audio stack every 20 s; it repairs only when something is really wrong,
-    and stays completely idle otherwise - it never interrupts audio you are playing.
+    AudioGuard.ps1  v1.1
+    Realtek audio auto-guard: resident in the background after logon.
+      * polls the audio stack every 20 s; repairs only real failures, stays idle otherwise, never interrupts audio
+      * one "jack-detect pre-arm" 90 s after logon: on this machine the Intel Detection Verification
+        device fails to load WudfRd at every boot, which stalls jack detection; reloading the codec re-arms it
+      * re-arms the same way after wake (power event EventType 7)
+      * idle fallback: when the headphone endpoint reads "not plugged" and no audio stream is active, it pre-arms once every 90 min,
+        which self-heals "headphones plugged but never enumerated"; it never acts while audio is playing
 
     Usage:
       AudioGuard.ps1                 Run the guard (started by a scheduled task at logon)
       AudioGuard.ps1 -Status         Print current health
       AudioGuard.ps1 -Once           Single health check
       AudioGuard.ps1 -Once -Repair   Check, and repair immediately if unhealthy
+      AudioGuard.ps1 -Status -PreArm  Pre-arm once now (admin, ~20 s of silence)
       AudioGuard.ps1 -Install        Install: copy to ProgramData and register the scheduled task
       AudioGuard.ps1 -Uninstall      Uninstall: remove the scheduled task and stop the guard
 #>
@@ -17,7 +22,8 @@ param(
     [switch]$Uninstall,
     [switch]$Once,
     [switch]$Status,
-    [switch]$Repair
+    [switch]$Repair,
+    [switch]$PreArm
 )
 
 $ErrorActionPreference = 'Continue'
@@ -31,7 +37,13 @@ $script:LogFile    = Join-Path $script:LogDir 'guard.log'
 $script:EngineOut  = Join-Path $script:LogDir 'engine_last.out'
 $script:Cooldown   = 300
 $script:MaxPerHour = 5
-$script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Uninstall)
+$script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Uninstall -or $PreArm)
+
+# Always use full paths: a scheduled task PATH may lack System32, and a bare pnputil.exe fails silently
+$script:PnPUtil    = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+$script:PowerCfg   = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+$script:LastPreArm = [datetime]::MinValue
+$script:PreArmGap  = 90   # minutes: minimum gap between idle pre-arms
 
 # ---------------------------------------------------------------- Basics
 
@@ -101,6 +113,88 @@ function Get-ActiveEndpoints {
     return $n
 }
 
+function Get-RealtekEndpoints {
+    # All Realtek-owned render endpoints (with jack role and state)
+    $base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+    $list = New-Object System.Collections.ArrayList
+    foreach ($k in (Get-ChildItem $base -ErrorAction SilentlyContinue)) {
+        $st = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).DeviceState
+        if ($null -eq $st) { continue }
+        $props = Join-Path $k.PSPath 'Properties'
+        $name = ''
+        $role = ''
+        try { $name = [string](Get-ItemProperty -LiteralPath $props -ErrorAction Stop).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6' } catch { }
+        try { $role = [string](Get-ItemProperty -LiteralPath $props -ErrorAction Stop).'{a45c254e-df1c-4efd-8020-67d146a850e0},2' } catch { }
+        if ($name -notmatch 'Realtek') { continue }
+        [void]$list.Add([pscustomobject]@{
+            Id     = $k.PSChildName
+            State  = [int]$st
+            Role   = $role
+            Active = ((($st -band 1) -eq 1))
+        })
+    }
+    return $list
+}
+
+function Get-JackState {
+    # Jack state: an ACTIVE Headphone endpoint means Windows has detected the headphones;
+    # an existing but non-ACTIVE endpoint (8=unplugged / 4=not present) means it has not
+    $eps = Get-RealtekEndpoints
+    $hp  = $eps | Where-Object { $_.Role -eq 'Headphone' -and $_.State -ne 4 } | Select-Object -First 1
+    $spk = $eps | Where-Object { $_.Role -eq 'Speaker'   -and $_.Active }        | Select-Object -First 1
+    $plugged = [bool]($hp -and $hp.Active)
+    return [pscustomobject]@{
+        Plugged      = $plugged
+        Known        = [bool]$hp
+        HeadphoneId  = if ($hp) { $hp.Id } else { '' }
+        HeadphoneRaw = if ($hp) { $hp.State } else { -1 }
+        SpeakerOk    = [bool]$spk
+    }
+}
+
+function Test-AudioBusy {
+    # Never reload while an audio stream is active, so playback is not interrupted
+    # Audio drivers only: the powercfg DRIVER section can also list GPU/NIC entries, which are not audio load
+    try { $req = (& $script:PowerCfg /requests 2>&1 | Out-String) } catch { return $false }
+    return [bool]($req -match '\[DRIVER\].*(Audio|Realtek|Intel)')
+}
+
+function Get-DetectionDevice {
+    try {
+        return (Get-PnpDevice -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -like '*DETECTIONVERIFICATION*' } |
+            Select-Object -First 1)
+    } catch { return $null }
+}
+
+function Get-JackWarningCount {
+    # Count jack-detection related load failures in Kernel-PnP 219/225 within the window
+    param([datetime]$Since)
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 219, 225; StartTime = $Since} -ErrorAction Stop
+        return @($ev | Where-Object { $_.Message -match 'DetectionVerification|WudfRd' }).Count
+    } catch { return 0 }
+}
+
+function Invoke-PreArm {
+    # Pre-arm jack detection: reload the function device (codec); costs ~20 s of endpoint rebuild
+    # Only runs when no audio stream is active; this is the only software-side fix for "plugged but not detected"
+    param([string]$FuncId = '', [string]$Why = '')
+    if (Test-AudioBusy) {
+        Write-Guard ('pre-arm skipped (audio stream active): ' + $Why)
+        return $false
+    }
+    if (-not $FuncId) {
+        $t = Find-RealtekFunction
+        if ($t) { $FuncId = $t.Func }
+    }
+    if (-not $FuncId) { Write-Guard 'pre-arm failed: no Realtek function device' 'WARN'; return $false }
+
+    $script:LastPreArm = Get-Date
+    Write-Guard ('pre-arming jack detection (' + $Why + '): reloading codec')
+    return (Invoke-DeviceRestart $FuncId)
+}
+
 function Test-AudioHealth {
     param([string]$FuncId)
 
@@ -128,11 +222,19 @@ function Test-AudioHealth {
     $active = Get-ActiveEndpoints 'Render'
     if ($active -lt 1) { [void]$issues.Add('no ACTIVE Realtek playback endpoint') }
 
+    # Jack-detect offload device (Intel Detection Verification): when it fails, no jack event reaches Windows
+    $dv = Get-DetectionDevice
+    if ($dv) {
+        if ([string]$dv.Status -ne 'OK') { [void]$issues.Add('jack detection device status ' + $dv.Status) }
+    }
+
     return [pscustomobject]@{
         Healthy = ($issues.Count -eq 0)
         Issues  = @($issues)
         Active  = $active
         Device  = $dev
+        Jack    = (Get-JackState)
+        DetDev  = $dv
     }
 }
 
@@ -148,14 +250,15 @@ function Invoke-DeviceRestart {
     if (-not $FuncId) { return $false }
 
     $out = ''
-    try { $out = (& pnputil.exe /restart-device $FuncId 2>&1 | Out-String) } catch { $out = [string]$_ }
-    if ($out -match 'Failed|pending system reboot|PendingReboot') {
+    try { $out = (& $script:PnPUtil /restart-device $FuncId 2>&1 | Out-String) } catch { $out = [string]$_ }
+    if ($out -match 'Failed|pending system reboot|PendingReboot|not recognized') {
         $tail = (($out.Trim() -split "`r`n") | Select-Object -Last 1)
         Write-Guard ('device restart did not succeed: ' + $tail) 'WARN'
         return $false
     }
 
-    for ($i = 0; $i -lt 12; $i++) {
+    # Measured: endpoint rebuild takes up to ~20 s here (endpoints are briefly NOTPRESENT); allow 30 s
+    for ($i = 0; $i -lt 43; $i++) {
         Start-Sleep -Milliseconds 700
         $now = Get-DeviceState $FuncId
         if ($now -and $now.Status -eq 'OK' -and (Get-ActiveEndpoints 'Render') -ge 1) { return $true }
@@ -167,8 +270,7 @@ function Invoke-DeviceRestart {
 function Invoke-JackRefresh {
     # Re-initialize the codec after wake (reset jack detection) - the cheapest fix
     param([string]$FuncId = '')
-    Write-Guard 're-initializing the codec after wake (reset jack detection)'
-    return (Invoke-DeviceRestart $FuncId)
+    return (Invoke-PreArm $FuncId 'system wake')
 }
 
 function Invoke-LightRepair {
@@ -181,6 +283,12 @@ function Invoke-LightRepair {
 
     Write-Guard ('light repair: restart vendor service and re-initialize codec ' + $FuncId)
     try { Restart-Service -Name 'RtkAudioUniversalService' -Force -ErrorAction SilentlyContinue } catch { }
+
+    # Reload the jack-detect offload device first (Intel Detection Verification); it alone can fix "no jack events"
+    $dv = Get-DetectionDevice
+    if ($dv) {
+        try { $null = (& $script:PnPUtil /restart-device $dv.InstanceId 2>&1 | Out-String) } catch { }
+    }
 
     # Use restart-device only, never disable/enable: the latter leaves a pending-reboot state that makes every later operation fail
     if (-not (Invoke-DeviceRestart $FuncId)) { return $false }
@@ -278,6 +386,11 @@ function Start-Watch {
         $repairTimes = New-Object System.Collections.ArrayList
         $badStreak   = 0
 
+        # First pre-arm after boot/logon: on this machine the Intel Detection Verification device
+        # fails to load WudfRd at every boot, which stalls jack detection; only a codec reload re-arms it
+        $startAt     = Get-Date
+        $bootArmed   = $false
+
         while ($true) {
             $ev = $null
             try { $ev = Wait-Event -Timeout 20 } catch { Start-Sleep -Seconds 20 }
@@ -304,6 +417,28 @@ function Start-Watch {
             if ($h.Healthy) {
                 if ($badStreak -gt 0) { Write-Guard 'audio stack is healthy again' }
                 $badStreak = 0
+
+                # One pre-arm 90 s after boot (let the system settle); if audio is playing, wait for the next poll,
+                # for at most 15 min, then log a WARN and leave it to the idle fallback instead of never acting
+                if (-not $bootArmed -and ((Get-Date) - $startAt).TotalSeconds -ge 90) {
+                    if (-not (Test-AudioBusy)) {
+                        $bootArmed = $true
+                        $warn = Get-JackWarningCount $startAt
+                        $why = 'boot pre-arm'
+                        if ($warn -gt 0) { $why += ' (' + $warn + ' jack-detection load failures this boot)' }
+                        [void](Invoke-PreArm $funcId $why)
+                    }
+                    elseif (((Get-Date) - $startAt).TotalMinutes -ge 15) {
+                        $bootArmed = $true
+                        Write-Guard 'boot pre-arm skipped (audio stream active); leaving it to the idle fallback' 'WARN'
+                    }
+                }
+                elseif ($bootArmed -and -not $h.Jack.Plugged -and
+                        ((Get-Date) - $script:LastPreArm).TotalMinutes -ge $script:PreArmGap) {
+                    # Idle fallback: when the headphones are not detected the endpoint reads "not plugged", so
+                    # nobody is listening and a reload interrupts nothing - perfect for restoring jack detection
+                    [void](Invoke-PreArm $funcId 'idle fallback')
+                }
                 continue
             }
 
@@ -433,7 +568,7 @@ if ($Uninstall) {
     exit 0
 }
 
-if ($Status -or $Once) {
+if ($Status -or $Once -or $PreArm) {
     $t = Find-RealtekFunction
     $funcId = $null
     if ($t) { $funcId = $t.Func }
@@ -447,11 +582,29 @@ if ($Status -or $Once) {
         Write-Host 'device: not found'
     }
     Write-Host ('ACTIVE Realtek playback endpoints: ' + $h.Active)
+    $j = $h.Jack
+    if ($j.Known) {
+        Write-Host ('headphone jack: ' + $(if ($j.Plugged) { 'plugged (detected)' } else { 'not plugged / not detected' }) +
+                    '  endpoint state=' + $j.HeadphoneRaw)
+    } else {
+        Write-Host 'headphone jack: no Headphone endpoint found'
+    }
+    if ($h.DetDev) {
+        Write-Host ('jack detection device: ' + $h.DetDev.Status + ' (' + $h.DetDev.FriendlyName + ')')
+    } else {
+        Write-Host 'jack detection device: not present'
+    }
+    Write-Host ('audio stream active: ' + $(if (Test-AudioBusy) { 'yes (no reload)' } else { 'no' }))
+    Write-Host ('last pre-arm: ' + $(if ($script:LastPreArm -gt [datetime]::MinValue) { $script:LastPreArm.ToString('yyyy-MM-dd HH:mm:ss') } else { 'not yet in this process' }))
     if ($h.Issues.Count -gt 0) { Write-Host ('issues: ' + ($h.Issues -join '; ')) }
 
     if ($Once -and $Repair -and -not $h.Healthy) {
         if (-not (Test-Admin)) { Write-Host 'administrator rights are required to repair'; exit 1 }
         [void](Invoke-Repair ($h.Issues -join '; ') $funcId)
+    }
+    if ($PreArm) {
+        if (-not (Test-Admin)) { Write-Host 'administrator rights are required to pre-arm'; exit 1 }
+        [void](Invoke-PreArm $funcId 'manual')
     }
     exit 0
 }

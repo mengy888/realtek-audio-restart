@@ -29,16 +29,31 @@ The manual tool installs nothing. The optional guard described below registers o
 If you would rather not run the tool at all, install the guard once. It starts at logon, stays in the background with no window and no tray icon, and acts only when the stack is actually broken.
 
 - Turns off device power management on the Intel SST DSP controller, so the controller never powers down and jack interrupts keep being served.
-- After every resume from sleep/hibernate, re-initializes the codec (~1–3 s of silence) to reset jack detection.
-- Polls every 20 s: device problem code, `AudioEndpointBuilder` / `Audiosrv` state, active Realtek playback endpoints.
-- After 3 consecutive failures (~1 min) it runs a light repair (restart the vendor service + `pnputil /restart-device` on the codec); if that fails it runs the full engine.
+- After every resume from sleep/hibernate, re-initializes the codec (~20 s of endpoint rebuild) to reset jack detection.
+- Polls every 20 s: device problem code, jack-detection device state, `AudioEndpointBuilder` / `Audiosrv` state, active Realtek playback endpoints.
+- After 3 consecutive failures (~1 min) it reloads the jack-detection device (Intel Detection Verification) and runs a light repair (restart the vendor service + `pnputil /restart-device` on the codec); if that fails it runs the full engine.
 - Cooldown 5 minutes, at most 5 repairs per hour. A healthy stack means it does nothing at all.
+
+### Jack-detection pre-arm (v1.1)
+
+The real first link in the chain: on this machine the `Detection Verification` device (Intel jack-detection offload, `oem19.inf`) **fails to load `\Driver\WudfRd` at every boot** (Kernel-PnP 219 in the System log), so no jack event ever reaches Windows. The speaker endpoint is always ACTIVE, which is why the old "is there any active endpoint" check saw nothing - and why "a reboot fixes it for a while" was the symptom.
+
+The guard therefore performs three "pre-arms" (reloading the codec = re-arming jack detection):
+
+1. **90 seconds after boot/logon**, while the system has settled and audio is usually silent;
+2. **after every wake**;
+3. **idle fallback**: when the headphone endpoint reads "not plugged" (`DeviceState=8`) and `powercfg /requests` shows no audio stream, once every 90 minutes - this self-heals "headphones plugged but never enumerated".
+
+It never acts while audio is playing (it checks `powercfg /requests`), so nothing you are listening to gets interrupted. During the rebuild the endpoints disappear for ~5-8 seconds; that is normal `pnputil /restart-device` behavior.
 
 ```powershell
 .\Install-AudioGuard.cmd    # double-click; requests elevation by itself
 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudioGuard\AudioGuard.ps1" -Status -PreArm   # pre-arm once, now
 .\Uninstall-AudioGuard.cmd  # removes the task and stops the guard
 ```
+
+`-Status` now also prints: whether the headphone jack is plugged (read from the Headphone endpoint state), the jack-detection device state, whether an audio stream is currently active, and the time of the last pre-arm.
 
 Install location `C:\ProgramData\RealtekAudioGuard`, scheduled task `RealtekAudioGuard`, log `guard.log`.
 
