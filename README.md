@@ -57,6 +57,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudio
 
 Install location `C:\ProgramData\RealtekAudioGuard`, scheduled task `RealtekAudioGuard`, log `guard.log`.
 
+### Why it came back after a few minutes (2026-11-29)
+
+The second relapse was the **codec's own idle power-down**. The audio class driver may drop to a low-power state when idle: on this machine `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}\0004` has no `PowerSettings` value, so the default policy applies. Once it powers down, jack detection stalls - and `Detection Verification` fails to load at every boot, so nothing wakes it up.
+
+Measured: right after a codec reload the Headphone endpoint flips from `8` (unplugged) to `1` (active), then drops back to `8` a few minutes later. That is why the idle fallback reloaded six times in one evening (14:27 / 15:57 / 17:27 / 18:57 / 20:28 / 21:58) and each time only helped briefly.
+
+Fix: write `PowerSettings` (3 DWORDs, all zero, i.e. `IdlePowerState=0`, never power down) into `0004`, then reload the codec. Guard v1.2 verifies and re-applies this on every start and once an hour, so a Windows or driver update cannot silently reset it. The original values are backed up at `%TEMP%\audio-class-0004-backup.reg`.
+
 ## What is inside
 
 | File | Purpose |

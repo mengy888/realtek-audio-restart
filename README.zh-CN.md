@@ -57,6 +57,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\RealtekAudio
 
 安装位置 `C:\ProgramData\RealtekAudioGuard`，计划任务名 `RealtekAudioGuard`，日志 `guard.log`。
 
+### 为什么"修好几分钟又失效"（2026-11-29）
+
+第二次复发的真凶是**编解码器自己的空闲掉电**。音频类驱动默认允许空闲后进入低功耗：本机 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}\0004` 下没有 `PowerSettings` 值，即按默认策略掉电。一旦掉电，插孔检测就停摆；而 `Detection Verification` 每次开机又加载失败，没人把插拔事件叫醒它。
+
+实测现象：重载编解码器后 Headphone 端点立刻从 `8`（未插入）翻回 `1`（已插入），几分钟后又掉回 `8`；守护的"空闲兜底"因此每 90 分钟重载一次、每次都只是短暂有效（日志 14:27 / 15:57 / 17:27 / 18:57 / 20:28 / 21:58 六次）。
+
+处理：给 `0004` 写入 `PowerSettings`（3 个 DWORD 全 0，即 `IdlePowerState=0`，永不掉电），再重载编解码器生效。守护 v1.2 每次启动会校验并纠正这个值，之后每小时复查一次，防止被系统或驱动更新重置。原值备份在 `%TEMP%\audio-class-0004-backup.reg`。
+
 ## 文件说明
 
 | 文件 | 作用 |

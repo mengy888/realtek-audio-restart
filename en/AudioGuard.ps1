@@ -43,6 +43,7 @@ $script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Unin
 $script:PnPUtil    = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $script:PowerCfg   = Join-Path $env:SystemRoot 'System32\powercfg.exe'
 $script:LastPreArm = [datetime]::MinValue
+$script:LastPolicyCheck = [datetime]::MinValue
 $script:PreArmGap  = 90   # minutes: minimum gap between idle pre-arms
 
 # ---------------------------------------------------------------- Basics
@@ -165,6 +166,32 @@ function Get-DetectionDevice {
             Where-Object { $_.InstanceId -like '*DETECTIONVERIFICATION*' } |
             Select-Object -First 1)
     } catch { return $null }
+}
+
+function Repair-IdlePowerPolicy {
+    # Keep the Realtek codec out of idle low power, permanently:
+    # once the audio class driver idles into low power, jack detection stalls; and this machine's DV (jack
+    # offload) also fails to load at boot, so nothing wakes it up - hence "fixed for a few minutes, then unplugged" again.
+    # PowerSettings = 3 DWORDs: ConservationIdleTime, PerformanceIdleTime, IdlePowerState
+    # IdlePowerState = 0 keeps it in D0 (never powers down). Returns $true when something was changed.
+    $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}'
+    $changed = $false
+    foreach ($k in (Get-ChildItem -LiteralPath $cls -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if (-not $p -or [string]$p.DriverDesc -notmatch 'Realtek|IntcAzAud') { continue }
+        $ps = $p.PowerSettings
+        $idle = $null
+        if ($ps -and $ps.Length -ge 12) { $idle = [BitConverter]::ToUInt32($ps, 8) }
+        if ($idle -eq 0) { continue }
+        try {
+            Set-ItemProperty -LiteralPath $k.PSPath -Name 'PowerSettings' -Value ([byte[]]@(0,0,0,0, 0,0,0,0, 0,0,0,0)) -Type Binary -ErrorAction Stop
+            $changed = $true
+            Write-Guard ('codec idle power-down disabled (' + $k.PSChildName + '  IdlePowerState=' + $idle + ' -> 0)')
+        } catch {
+            Write-Guard ('failed to write the idle power policy: ' + $_.Exception.Message) 'WARN'
+        }
+    }
+    return $changed
 }
 
 function Get-JackWarningCount {
@@ -391,6 +418,9 @@ function Start-Watch {
         $startAt     = Get-Date
         $bootArmed   = $false
 
+        # At every start, verify "codec never idles into low power"; revert it immediately if Windows or a driver reset it
+        if (Repair-IdlePowerPolicy) { Write-Guard 'idle power policy corrected; takes effect on the next pre-arm reload' }
+
         while ($true) {
             $ev = $null
             try { $ev = Wait-Event -Timeout 20 } catch { Start-Sleep -Seconds 20 }
@@ -417,6 +447,12 @@ function Start-Watch {
             if ($h.Healthy) {
                 if ($badStreak -gt 0) { Write-Guard 'audio stack is healthy again' }
                 $badStreak = 0
+
+                # Re-check "codec never idles into low power" hourly; revert and reload when it was reset
+                if (((Get-Date) - $script:LastPolicyCheck).TotalMinutes -ge 60) {
+                    $script:LastPolicyCheck = Get-Date
+                    if (Repair-IdlePowerPolicy) { [void](Invoke-PreArm $funcId 'policy fix') }
+                }
 
                 # One pre-arm 90 s after boot (let the system settle); if audio is playing, wait for the next poll,
                 # for at most 15 min, then log a WARN and leave it to the idle fallback instead of never acting

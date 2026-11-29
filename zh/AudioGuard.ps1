@@ -43,6 +43,7 @@ $script:Echo       = [bool]($Once -or $Status -or $Repair -or $Install -or $Unin
 $script:PnPUtil    = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $script:PowerCfg   = Join-Path $env:SystemRoot 'System32\powercfg.exe'
 $script:LastPreArm = [datetime]::MinValue
+$script:LastPolicyCheck = [datetime]::MinValue
 $script:PreArmGap  = 90   # 分钟：空闲兜底预武装的最小间隔
 
 # ---------------------------------------------------------------- 基础
@@ -165,6 +166,32 @@ function Get-DetectionDevice {
             Where-Object { $_.InstanceId -like '*DETECTIONVERIFICATION*' } |
             Select-Object -First 1)
     } catch { return $null }
+}
+
+function Repair-IdlePowerPolicy {
+    # 让 Realtek 编解码器永不走空闲低功耗：
+    # 音频类驱动一旦空闲进入低功耗，插孔检测就停摆；本机 DV（插孔卸载）开机又加载失败，
+    # 没人把插拔事件叫醒它，于是"修好几分钟又变回未插入"。
+    # PowerSettings = 3 个 DWORD：ConservationIdleTime, PerformanceIdleTime, IdlePowerState
+    # IdlePowerState = 0 表示始终保持 D0（不掉电）。返回 $true 表示本次有改动。
+    $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}'
+    $changed = $false
+    foreach ($k in (Get-ChildItem -LiteralPath $cls -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if (-not $p -or [string]$p.DriverDesc -notmatch 'Realtek|IntcAzAud') { continue }
+        $ps = $p.PowerSettings
+        $idle = $null
+        if ($ps -and $ps.Length -ge 12) { $idle = [BitConverter]::ToUInt32($ps, 8) }
+        if ($idle -eq 0) { continue }
+        try {
+            Set-ItemProperty -LiteralPath $k.PSPath -Name 'PowerSettings' -Value ([byte[]]@(0,0,0,0, 0,0,0,0, 0,0,0,0)) -Type Binary -ErrorAction Stop
+            $changed = $true
+            Write-Guard ('已关闭编解码器空闲掉电（' + $k.PSChildName + '  IdlePowerState=' + $idle + ' -> 0）')
+        } catch {
+            Write-Guard ('写入空闲掉电策略失败：' + $_.Exception.Message) 'WARN'
+        }
+    }
+    return $changed
 }
 
 function Get-JackWarningCount {
@@ -391,6 +418,9 @@ function Start-Watch {
         $startAt     = Get-Date
         $bootArmed   = $false
 
+        # 每次启动先确认"编解码器永不空闲掉电"，被系统或驱动重置过就立刻改回来
+        if (Repair-IdlePowerPolicy) { Write-Guard '空闲掉电策略已纠正，将在预武装重载时生效' }
+
         while ($true) {
             $ev = $null
             try { $ev = Wait-Event -Timeout 20 } catch { Start-Sleep -Seconds 20 }
@@ -417,6 +447,12 @@ function Start-Watch {
             if ($h.Healthy) {
                 if ($badStreak -gt 0) { Write-Guard '音频栈已恢复正常' }
                 $badStreak = 0
+
+                # 每小时复查一次"编解码器永不空闲掉电"，被系统/驱动重置就改回来并重载生效
+                if (((Get-Date) - $script:LastPolicyCheck).TotalMinutes -ge 60) {
+                    $script:LastPolicyCheck = Get-Date
+                    if (Repair-IdlePowerPolicy) { [void](Invoke-PreArm $funcId '策略纠正') }
+                }
 
                 # 开机后 90 秒（等系统初始化完）做一次预武装；有声音在播就等下一轮，
                 # 最多等 15 分钟，之后记一条 WARN 交给空闲兜底，避免一直卡着不动作
